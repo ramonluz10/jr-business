@@ -33,6 +33,11 @@ npm run dev
 ```
 Acesse `http://localhost:5173`.
 
+## Publicação gratuita no Render
+O arquivo `render.yaml` configura o frontend, a API e o PostgreSQL no plano gratuito do Render. Para publicar, conecte o repositório GitHub `ramonluz10/jr-business` a um novo Blueprint no Render e aplique a configuração.
+
+O plano gratuito é temporário e limitado: a API pode dormir após inatividade, e o PostgreSQL gratuito expira após 30 dias. Não use esta configuração para produção nem para dados reais; exporte os dados antes da expiração ou migre para um banco pago.
+
 ## Primeiro acesso
 Na tela de login, escolha **Criar empresa** e informe nome da empresa, seu nome, e-mail e senha. Isso cria a empresa e o primeiro usuário como proprietário.
 

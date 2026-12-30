@@ -1,0 +1,47 @@
+services:
+  - type: web
+    name: sem-nome-api
+    runtime: node
+    plan: free
+    region: ohio
+    rootDir: backend
+    buildCommand: npm ci
+    startCommand: npm start
+    initialDeployHook: npm run setup-db
+    healthCheckPath: /api/health
+    envVars:
+      - key: DATABASE_URL
+        fromDatabase:
+          name: sem-nome-db
+          property: connectionString
+      - key: JWT_SECRET
+        generateValue: true
+      - key: CLIENT_ORIGIN
+        fromService:
+          type: web
+          name: sem-nome-web
+          envVarKey: RENDER_EXTERNAL_URL
+      - key: NODE_ENV
+        value: production
+
+  - type: web
+    name: sem-nome-web
+    runtime: static
+    region: ohio
+    rootDir: frontend
+    buildCommand: npm ci && npm run build
+    staticPublishPath: dist
+    envVars:
+      - key: VITE_API_URL
+        fromService:
+          type: web
+          name: sem-nome-api
+          envVarKey: RENDER_EXTERNAL_URL
+
+databases:
+  - name: sem-nome-db
+    databaseName: sem_nome
+    user: sem_nome_app
+    plan: free
+    region: ohio
+    postgresMajorVersion: '18'
