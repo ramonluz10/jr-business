@@ -27,7 +27,6 @@ services:
   - type: web
     name: sem-nome-web
     runtime: static
-    region: ohio
     rootDir: frontend
     buildCommand: npm ci && npm run build
     staticPublishPath: dist
