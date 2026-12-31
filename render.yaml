@@ -6,8 +6,7 @@ services:
     region: ohio
     rootDir: backend
     buildCommand: npm ci
-    startCommand: npm start
-    initialDeployHook: npm run setup-db
+    startCommand: npm run setup-db && npm start
     healthCheckPath: /api/health
     envVars:
       - key: DATABASE_URL
