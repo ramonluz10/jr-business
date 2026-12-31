@@ -6,25 +6,43 @@ import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import { z } from 'zod';
 import dotenv from 'dotenv';
+import crypto from 'node:crypto';
+import { pathToFileURL } from 'node:url';
 import { pool } from './db.js';
 import { authenticate } from './middleware.js';
+import { requirePermission,requirePlanModule } from './middleware.js';
+import { settingsRouter } from './settings.js';
 
 dotenv.config();
 if (!process.env.JWT_SECRET || process.env.JWT_SECRET.length < 32) {
   throw new Error('Configure JWT_SECRET com pelo menos 32 caracteres no .env');
 }
 const app = express();
+app.set('trust proxy',1);
 app.use(helmet());
 app.use(cors({ origin: process.env.CLIENT_ORIGIN || 'http://localhost:5173' }));
-app.use(express.json({ limit: '1mb' }));
+app.use(express.json({ limit: '50mb' }));
 app.use('/api', rateLimit({ windowMs: 15 * 60 * 1000, limit: 300 }));
+app.use('/api/auth/login',rateLimit({windowMs:15*60*1000,limit:10,standardHeaders:true,legacyHeaders:false}));
+app.use('/api/auth/register',rateLimit({windowMs:60*60*1000,limit:5,standardHeaders:true,legacyHeaders:false}));
 const asyncRoute = fn => (req,res,next) => Promise.resolve(fn(req,res,next)).catch(next);
+async function audit(req,type,description,options={}) {
+  await pool.query(
+    `INSERT INTO audit_logs(company_id,branch_id,user_id,operation_type,description,affected_table,affected_id,result,metadata,ip_address)
+     VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+    [req.user.companyId,options.branchId||null,req.user.id,type,description,options.table||null,
+     options.id||null,options.result||'success',options.metadata||{},req.ip||req.socket.remoteAddress||null]
+  );
+}
 
 const registerSchema = z.object({
   companyName: z.string().trim().min(2).max(160),
   name: z.string().trim().min(2).max(120),
   email: z.string().trim().email().max(180).transform(v => v.toLowerCase()),
-  password: z.string().min(10).max(100)
+  password: z.string().min(10).max(100).refine(
+    value=>/[A-Z]/.test(value)&&/[a-z]/.test(value)&&/\d/.test(value)&&/[^A-Za-z0-9]/.test(value),
+    'A senha precisa conter maiúscula, minúscula, número e símbolo.'
+  )
 });
 const loginSchema = z.object({
   email: z.string().trim().email().transform(v => v.toLowerCase()),
@@ -36,12 +54,14 @@ const productSchema = z.object({
   price: z.coerce.number().min(0),
   cost: z.coerce.number().min(0).default(0),
   stock: z.coerce.number().int().min(0).default(0),
-  minStock: z.coerce.number().int().min(0).default(0)
+  minStock: z.coerce.number().int().min(0).default(0),
+  branchId: z.string().uuid().nullable().optional()
 });
 const customerSchema = z.object({
   name: z.string().trim().min(2).max(180),
   email: z.string().trim().email().optional().or(z.literal('')),
-  phone: z.string().trim().max(40).optional()
+  phone: z.string().trim().max(40).optional(),
+  branchId: z.string().uuid().nullable().optional()
 });
 
 function issueToken(user) {
@@ -53,6 +73,8 @@ function issueToken(user) {
 }
 
 app.get('/api/health', (req,res) => res.json({ status: 'ok', app: 'SEM NOME API' }));
+
+app.use('/api/settings', settingsRouter);
 
 app.post('/api/auth/register', asyncRoute(async (req,res) => {
   const parsed = registerSchema.safeParse(req.body);
@@ -73,9 +95,45 @@ app.post('/api/auth/register', asyncRoute(async (req,res) => {
        VALUES($1,$2,$3,$4,'owner') RETURNING id,company_id,name,email,role`,
       [company.rows[0].id, name, email, hash]
     );
-    await client.query('COMMIT');
+    await client.query('INSERT INTO company_preferences(company_id) VALUES($1) ON CONFLICT(company_id) DO NOTHING',[company.rows[0].id]);
+    await client.query(
+      `INSERT INTO role_permissions(company_id,role,module,permissions)
+       SELECT $1,role,module,permissions FROM (VALUES
+         ('owner','*','{"view":true,"create":true,"edit":true,"delete":true,"approve":true,"export":true}'::jsonb),
+         ('administrator','*','{"view":true,"create":true,"edit":true,"delete":true,"approve":true,"export":true}'::jsonb),
+         ('manager','products','{"view":true,"create":true,"edit":true,"delete":false,"approve":true,"export":true}'::jsonb),
+         ('manager','customers','{"view":true,"create":true,"edit":true,"delete":false,"approve":true,"export":true}'::jsonb),
+         ('manager','sales','{"view":true,"create":true,"edit":true,"delete":false,"approve":true,"export":true}'::jsonb),
+         ('seller','products','{"view":true,"create":false,"edit":false,"delete":false,"approve":false,"export":false}'::jsonb),
+         ('seller','customers','{"view":true,"create":true,"edit":true,"delete":false,"approve":false,"export":false}'::jsonb),
+         ('seller','sales','{"view":true,"create":true,"edit":false,"delete":false,"approve":false,"export":false}'::jsonb),
+         ('stock','products','{"view":true,"create":true,"edit":true,"delete":false,"approve":false,"export":true}'::jsonb),
+         ('stock','customers','{"view":true,"create":false,"edit":false,"delete":false,"approve":false,"export":false}'::jsonb),
+         ('stock','sales','{"view":true,"create":false,"edit":false,"delete":false,"approve":false,"export":false}'::jsonb),
+         ('finance','products','{"view":true,"create":false,"edit":false,"delete":false,"approve":false,"export":true}'::jsonb),
+         ('finance','customers','{"view":true,"create":false,"edit":false,"delete":false,"approve":false,"export":true}'::jsonb),
+         ('finance','sales','{"view":true,"create":false,"edit":true,"delete":false,"approve":true,"export":true}'::jsonb),
+         ('employee','products','{"view":true,"create":false,"edit":false,"delete":false,"approve":false,"export":false}'::jsonb),
+         ('employee','customers','{"view":true,"create":false,"edit":false,"delete":false,"approve":false,"export":false}'::jsonb),
+         ('employee','sales','{"view":true,"create":false,"edit":false,"delete":false,"approve":false,"export":false}'::jsonb)
+       ) AS defaults(role,module,permissions)
+       ON CONFLICT(company_id,role,module) DO NOTHING`,
+      [company.rows[0].id]
+    );
+    await client.query(
+      `INSERT INTO audit_logs(company_id,user_id,operation_type,description,result)
+       VALUES($1,$2,'company.create','Empresa cadastrada','success')`,
+      [company.rows[0].id,result.rows[0].id]
+    );
     const user = result.rows[0];
-    res.status(201).json({ token: issueToken(user), user: { id:user.id,name:user.name,email:user.email,role:user.role }, company: company.rows[0] });
+    const token=issueToken(user);
+    await client.query(
+      `INSERT INTO user_sessions(company_id,user_id,token_hash,ip_address,user_agent,expires_at)
+       VALUES($1,$2,$3,$4,$5,NOW()+INTERVAL '8 hours')`,
+      [user.company_id,user.id,crypto.createHash('sha256').update(token).digest('hex'),req.ip||req.socket.remoteAddress||null,req.headers['user-agent']||null]
+    );
+    await client.query('COMMIT');
+    res.status(201).json({ token, user: { id:user.id,name:user.name,email:user.email,role:user.role }, company: company.rows[0] });
   } catch (e) {
     await client.query('ROLLBACK'); throw e;
   } finally { client.release(); }
@@ -86,15 +144,48 @@ app.post('/api/auth/login', asyncRoute(async (req,res) => {
   if (!parsed.success) return res.status(400).json({ error: 'Informe e-mail e senha válidos.' });
   const { email,password } = parsed.data;
   const result = await pool.query(
-    `SELECT u.id,u.company_id,u.name,u.email,u.role,u.password_hash,c.name AS company_name
+    `SELECT u.id,u.company_id,u.name,u.email,u.role,u.password_hash,u.active,u.blocked,u.locked_until,c.name AS company_name,c.status AS company_status
      FROM users u JOIN companies c ON c.id=u.company_id WHERE u.email=$1`,
     [email]
   );
   const user = result.rows[0];
-  if (!user || !(await bcrypt.compare(password,user.password_hash))) {
+  if (!user) {
+    await pool.query('INSERT INTO login_attempts(email,success,ip_address) VALUES($1,false,$2)',[email,req.ip||req.socket.remoteAddress||null]);
     return res.status(401).json({ error: 'E-mail ou senha incorretos.' });
   }
-  res.json({ token: issueToken(user), user: { id:user.id,name:user.name,email:user.email,role:user.role }, company: { id:user.company_id,name:user.company_name } });
+  if (user.company_status==='suspended') {
+    await pool.query('INSERT INTO login_attempts(company_id,email,success,ip_address) VALUES($1,$2,false,$3)',[user.company_id,email,req.ip||req.socket.remoteAddress||null]);
+    return res.status(423).json({error:'A conta da empresa está suspensa.'});
+  }
+  if (user.active===false || user.blocked===true || (user.locked_until && new Date(user.locked_until)>new Date())) {
+    await pool.query('INSERT INTO login_attempts(company_id,email,success,ip_address) VALUES($1,$2,false,$3)',[user.company_id,email,req.ip||req.socket.remoteAddress||null]);
+    return res.status(423).json({error:'Conta bloqueada ou temporariamente inativa.'});
+  }
+  if (!(await bcrypt.compare(password,user.password_hash))) {
+    const attempts=await pool.query(
+      `UPDATE users SET failed_login_attempts=failed_login_attempts+1,
+       locked_until=CASE WHEN failed_login_attempts+1>=5 THEN NOW()+INTERVAL '15 minutes' ELSE locked_until END
+       WHERE id=$1 RETURNING failed_login_attempts,locked_until`,
+      [user.id]
+    );
+    await pool.query('INSERT INTO login_attempts(company_id,email,success,ip_address) VALUES($1,$2,false,$3)',[user.company_id,email,req.ip||req.socket.remoteAddress||null]);
+    const locked=attempts.rows[0].locked_until && new Date(attempts.rows[0].locked_until)>new Date();
+    return res.status(locked?423:401).json({ error: locked?'Conta bloqueada por 15 minutos após tentativas excessivas.':'E-mail ou senha incorretos.' });
+  }
+  await pool.query('UPDATE users SET failed_login_attempts=0,locked_until=NULL,last_login_at=NOW() WHERE id=$1',[user.id]);
+  await pool.query('INSERT INTO login_attempts(company_id,email,success,ip_address) VALUES($1,$2,true,$3)',[user.company_id,email,req.ip||req.socket.remoteAddress||null]);
+  const token=issueToken(user);
+  await pool.query(
+    `INSERT INTO user_sessions(company_id,user_id,token_hash,ip_address,user_agent,expires_at)
+     VALUES($1,$2,$3,$4,$5,NOW()+INTERVAL '8 hours')`,
+    [user.company_id,user.id,crypto.createHash('sha256').update(token).digest('hex'),req.ip||req.socket.remoteAddress||null,req.headers['user-agent']||null]
+  );
+  await pool.query(
+    `INSERT INTO audit_logs(company_id,user_id,operation_type,description,result,ip_address)
+     VALUES($1,$2,'auth.login','Login realizado','success',$3)`,
+    [user.company_id,user.id,req.ip||req.socket.remoteAddress||null]
+  );
+  res.json({ token, user: { id:user.id,name:user.name,email:user.email,role:user.role }, company: { id:user.company_id,name:user.company_name } });
 }));
 
 app.get('/api/me', authenticate, asyncRoute(async (req,res) => {
@@ -106,7 +197,7 @@ app.get('/api/me', authenticate, asyncRoute(async (req,res) => {
   res.json(r.rows[0]);
 }));
 
-app.get('/api/dashboard', authenticate, asyncRoute(async (req,res) => {
+app.get('/api/dashboard', authenticate, requirePlanModule('dashboard'), asyncRoute(async (req,res) => {
   const companyId = req.user.companyId;
   const [products,customers,sales,low,latest] = await Promise.all([
     pool.query('SELECT COUNT(*)::int AS total FROM products WHERE company_id=$1 AND active=true',[companyId]),
@@ -121,83 +212,136 @@ app.get('/api/dashboard', authenticate, asyncRoute(async (req,res) => {
     lowStock:low.rows[0].total, latestSales:latest.rows });
 }));
 
-app.get('/api/products', authenticate, asyncRoute(async (req,res) => {
-  const r = await pool.query('SELECT id,name,sku,price,cost,stock,min_stock AS "minStock",created_at FROM products WHERE company_id=$1 AND active=true ORDER BY created_at DESC',[req.user.companyId]);
+app.get('/api/products', authenticate, requirePlanModule('products'), requirePermission('products','view'), asyncRoute(async (req,res) => {
+  const branchId=typeof req.query.branchId==='string'?req.query.branchId:null;
+  if(branchId&&!z.string().uuid().safeParse(branchId).success)return res.status(400).json({error:'Filial inválida.'});
+  const r = await pool.query('SELECT id,name,sku,price,cost,stock,min_stock AS "minStock",branch_id AS "branchId",created_at FROM products WHERE company_id=$1 AND active=true AND ($2::uuid IS NULL OR branch_id=$2) ORDER BY created_at DESC',[req.user.companyId,branchId]);
   res.json(r.rows);
 }));
-app.post('/api/products', authenticate, asyncRoute(async (req,res) => {
+app.post('/api/products', authenticate, requirePlanModule('products'), requirePermission('products','create'), asyncRoute(async (req,res) => {
   const p = productSchema.safeParse(req.body);
   if (!p.success) return res.status(400).json({ error:p.error.issues[0].message });
   const d=p.data;
+  if(d.branchId){
+    const b=await pool.query('SELECT id FROM branches WHERE id=$1 AND company_id=$2',[d.branchId,req.user.companyId]);
+    if(!b.rowCount)return res.status(400).json({error:'Filial inválida.'});
+  }
   const r=await pool.query(
-    `INSERT INTO products(company_id,name,sku,price,cost,stock,min_stock)
-     VALUES($1,$2,$3,$4,$5,$6,$7)
+    `INSERT INTO products(company_id,branch_id,name,sku,price,cost,stock,min_stock)
+     VALUES($1,$2,$3,$4,$5,$6,$7,$8)
      RETURNING id,name,sku,price,cost,stock,min_stock AS "minStock"`,
-    [req.user.companyId,d.name,d.sku || null,d.price,d.cost,d.stock,d.minStock]
+    [req.user.companyId,d.branchId||null,d.name,d.sku || null,d.price,d.cost,d.stock,d.minStock]
   );
+  await audit(req,'product.create','Produto cadastrado',{table:'products',id:r.rows[0].id,branchId:d.branchId});
   res.status(201).json(r.rows[0]);
 }));
-app.put('/api/products/:id', authenticate, asyncRoute(async (req,res) => {
+app.put('/api/products/:id', authenticate, requirePlanModule('products'), requirePermission('products','edit'), asyncRoute(async (req,res) => {
   const p=productSchema.safeParse(req.body);
   if (!p.success) return res.status(400).json({ error:p.error.issues[0].message });
   const d=p.data;
+  if(d.branchId){
+    const b=await pool.query('SELECT id FROM branches WHERE id=$1 AND company_id=$2',[d.branchId,req.user.companyId]);
+    if(!b.rowCount)return res.status(400).json({error:'Filial inválida.'});
+  }
   const r=await pool.query(
-    `UPDATE products SET name=$1,sku=$2,price=$3,cost=$4,stock=$5,min_stock=$6
-     WHERE id=$7 AND company_id=$8 AND active=true
+    `UPDATE products SET branch_id=$1,name=$2,sku=$3,price=$4,cost=$5,stock=$6,min_stock=$7
+     WHERE id=$8 AND company_id=$9 AND active=true
      RETURNING id,name,sku,price,cost,stock,min_stock AS "minStock"`,
-    [d.name,d.sku || null,d.price,d.cost,d.stock,d.minStock,req.params.id,req.user.companyId]
+    [d.branchId||null,d.name,d.sku || null,d.price,d.cost,d.stock,d.minStock,req.params.id,req.user.companyId]
   );
   if (!r.rowCount) return res.status(404).json({error:'Produto não encontrado.'});
+  await audit(req,'product.update','Produto editado',{table:'products',id:req.params.id,branchId:d.branchId});
   res.json(r.rows[0]);
 }));
-app.delete('/api/products/:id', authenticate, asyncRoute(async (req,res) => {
+app.delete('/api/products/:id', authenticate, requirePlanModule('products'), requirePermission('products','delete'), asyncRoute(async (req,res) => {
   const r=await pool.query('UPDATE products SET active=false WHERE id=$1 AND company_id=$2 RETURNING id',[req.params.id,req.user.companyId]);
   if (!r.rowCount) return res.status(404).json({error:'Produto não encontrado.'});
+  await audit(req,'product.delete','Produto arquivado',{table:'products',id:req.params.id});
   res.json({message:'Produto arquivado.'});
 }));
 
-app.get('/api/customers', authenticate, asyncRoute(async (req,res) => {
-  const r=await pool.query('SELECT id,name,email,phone,created_at FROM customers WHERE company_id=$1 ORDER BY created_at DESC',[req.user.companyId]);
+app.get('/api/customers', authenticate, requirePlanModule('customers'), requirePermission('customers','view'), asyncRoute(async (req,res) => {
+  const branchId=typeof req.query.branchId==='string'?req.query.branchId:null;
+  if(branchId&&!z.string().uuid().safeParse(branchId).success)return res.status(400).json({error:'Filial inválida.'});
+  const r=await pool.query('SELECT id,name,email,phone,branch_id AS "branchId",created_at FROM customers WHERE company_id=$1 AND active=true AND ($2::uuid IS NULL OR branch_id=$2) ORDER BY created_at DESC',[req.user.companyId,branchId]);
   res.json(r.rows);
 }));
-app.post('/api/customers', authenticate, asyncRoute(async (req,res) => {
+app.post('/api/customers', authenticate, requirePlanModule('customers'), requirePermission('customers','create'), asyncRoute(async (req,res) => {
   const p=customerSchema.safeParse(req.body);
   if (!p.success) return res.status(400).json({error:p.error.issues[0].message});
   const d=p.data;
+  if(d.branchId){
+    const b=await pool.query('SELECT id FROM branches WHERE id=$1 AND company_id=$2',[d.branchId,req.user.companyId]);
+    if(!b.rowCount)return res.status(400).json({error:'Filial inválida.'});
+  }
   const r=await pool.query(
-    'INSERT INTO customers(company_id,name,email,phone) VALUES($1,$2,$3,$4) RETURNING id,name,email,phone,created_at',
-    [req.user.companyId,d.name,d.email || null,d.phone || null]
+    'INSERT INTO customers(company_id,branch_id,name,email,phone) VALUES($1,$2,$3,$4,$5) RETURNING id,name,email,phone,created_at',
+    [req.user.companyId,d.branchId||null,d.name,d.email || null,d.phone || null]
   );
+  await audit(req,'customer.create','Cliente cadastrado',{table:'customers',id:r.rows[0].id,branchId:d.branchId});
   res.status(201).json(r.rows[0]);
 }));
+app.put('/api/customers/:id', authenticate, requirePlanModule('customers'), requirePermission('customers','edit'), asyncRoute(async (req,res) => {
+  const p=customerSchema.safeParse(req.body);
+  if(!p.success)return res.status(400).json({error:p.error.issues[0].message});
+  const d=p.data;
+  if(d.branchId){
+    const branch=await pool.query('SELECT id FROM branches WHERE id=$1 AND company_id=$2',[d.branchId,req.user.companyId]);
+    if(!branch.rowCount)return res.status(400).json({error:'Filial inválida.'});
+  }
+  const r=await pool.query(
+    `UPDATE customers SET name=$1,email=$2,phone=$3,branch_id=$4
+     WHERE id=$5 AND company_id=$6 AND active=true
+     RETURNING id,name,email,phone,branch_id AS "branchId",created_at`,
+    [d.name,d.email||null,d.phone||null,d.branchId||null,req.params.id,req.user.companyId]
+  );
+  if(!r.rowCount)return res.status(404).json({error:'Cliente não encontrado.'});
+  await audit(req,'customer.update','Cliente editado',{table:'customers',id:req.params.id,branchId:d.branchId});
+  res.json(r.rows[0]);
+}));
+app.delete('/api/customers/:id', authenticate, requirePlanModule('customers'), requirePermission('customers','delete'), asyncRoute(async (req,res) => {
+  const r=await pool.query(
+    'UPDATE customers SET active=false WHERE id=$1 AND company_id=$2 AND active=true RETURNING id',
+    [req.params.id,req.user.companyId]
+  );
+  if(!r.rowCount)return res.status(404).json({error:'Cliente não encontrado.'});
+  await audit(req,'customer.delete','Cliente arquivado',{table:'customers',id:req.params.id});
+  res.json({message:'Cliente arquivado.'});
+}));
 
-app.post('/api/sales', authenticate, asyncRoute(async (req,res) => {
-  const schema=z.object({ customerId:z.string().uuid().nullable().optional(), items:z.array(z.object({productId:z.string().uuid(),quantity:z.number().int().positive()})).min(1) });
+app.post('/api/sales', authenticate, requirePlanModule('sales'), requirePermission('sales','create'), asyncRoute(async (req,res) => {
+  const schema=z.object({ customerId:z.string().uuid().nullable().optional(), branchId:z.string().uuid().nullable().optional(), items:z.array(z.object({productId:z.string().uuid(),quantity:z.number().int().positive()})).min(1) });
   const parsed=schema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({error:'Informe ao menos um item válido.'});
   const client=await pool.connect();
   try {
     await client.query('BEGIN');
     const companyId=req.user.companyId;
+    if(parsed.data.branchId){
+      const branch=await client.query('SELECT id FROM branches WHERE id=$1 AND company_id=$2',[parsed.data.branchId,companyId]);
+      if(!branch.rowCount){await client.query('ROLLBACK');return res.status(400).json({error:'Filial inválida.'});}
+    }
     if (parsed.data.customerId) {
-      const c=await client.query('SELECT id FROM customers WHERE id=$1 AND company_id=$2',[parsed.data.customerId,companyId]);
+      const c=await client.query('SELECT id,branch_id FROM customers WHERE id=$1 AND company_id=$2',[parsed.data.customerId,companyId]);
       if (!c.rowCount) { await client.query('ROLLBACK'); return res.status(400).json({error:'Cliente inválido.'}); }
+      if(c.rows[0].branch_id&&c.rows[0].branch_id!==parsed.data.branchId){await client.query('ROLLBACK');return res.status(400).json({error:'O cliente pertence a outra filial.'});}
     }
     let total=0; const items=[];
     for (const item of parsed.data.items) {
       const pr=await client.query(
-        'SELECT id,name,price,stock FROM products WHERE id=$1 AND company_id=$2 AND active=true FOR UPDATE',
+        'SELECT id,name,price,stock,branch_id FROM products WHERE id=$1 AND company_id=$2 AND active=true FOR UPDATE',
         [item.productId,companyId]
       );
       if (!pr.rowCount) { await client.query('ROLLBACK'); return res.status(400).json({error:'Produto não encontrado.'}); }
       const product=pr.rows[0];
+      if(product.branch_id&&product.branch_id!==parsed.data.branchId){await client.query('ROLLBACK');return res.status(400).json({error:`O produto ${product.name} pertence a outra filial.`});}
       if (product.stock < item.quantity) { await client.query('ROLLBACK'); return res.status(400).json({error:`Estoque insuficiente para ${product.name}.`}); }
       const unitPrice=Number(product.price), subtotal=unitPrice*item.quantity;
       total+=subtotal; items.push({...item,product,unitPrice,subtotal});
     }
     const sale=await client.query(
-      'INSERT INTO sales(company_id,customer_id,user_id,total) VALUES($1,$2,$3,$4) RETURNING id,total,created_at',
-      [companyId,parsed.data.customerId || null,req.user.id,total]
+      'INSERT INTO sales(company_id,branch_id,customer_id,user_id,total) VALUES($1,$2,$3,$4,$5) RETURNING id,total,created_at',
+      [companyId,parsed.data.branchId||null,parsed.data.customerId || null,req.user.id,total]
     );
     for (const item of items) {
       await client.query('UPDATE products SET stock=stock-$1 WHERE id=$2 AND company_id=$3',[item.quantity,item.product.id,companyId]);
@@ -207,26 +351,64 @@ app.post('/api/sales', authenticate, asyncRoute(async (req,res) => {
       );
     }
     await client.query('COMMIT');
+    await audit(req,'sale.create','Venda registrada e estoque atualizado',{table:'sales',id:sale.rows[0].id,branchId:parsed.data.branchId,metadata:{total}});
     res.status(201).json({...sale.rows[0],items:items.map(i=>({name:i.product.name,quantity:i.quantity,subtotal:i.subtotal}))});
   } catch(e) { await client.query('ROLLBACK'); throw e; }
   finally { client.release(); }
 }));
 
-app.get('/api/sales', authenticate, asyncRoute(async (req,res) => {
+app.get('/api/sales', authenticate, requirePlanModule('sales'), requirePermission('sales','view'), asyncRoute(async (req,res) => {
+  const branchId=typeof req.query.branchId==='string'?req.query.branchId:null;
+  if(branchId&&!z.string().uuid().safeParse(branchId).success)return res.status(400).json({error:'Filial inválida.'});
   const r=await pool.query(
-    `SELECT s.id,s.total,s.created_at,c.name AS customer_name
+    `SELECT s.id,s.total,s.status,s.created_at,s.branch_id AS branch_id,c.name AS customer_name
      FROM sales s LEFT JOIN customers c ON c.id=s.customer_id AND c.company_id=s.company_id
-     WHERE s.company_id=$1 ORDER BY s.created_at DESC LIMIT 100`,
-    [req.user.companyId]
+     WHERE s.company_id=$1 AND ($2::uuid IS NULL OR s.branch_id=$2) ORDER BY s.created_at DESC LIMIT 100`,
+    [req.user.companyId,branchId]
   );
   res.json(r.rows);
+}));
+
+app.put('/api/sales/:id/cancel', authenticate, requirePlanModule('sales'), requirePermission('sales','approve'), asyncRoute(async (req,res) => {
+  const client=await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const sale=await client.query(
+      `SELECT id,status,branch_id FROM sales WHERE id=$1 AND company_id=$2 FOR UPDATE`,
+      [req.params.id,req.user.companyId]
+    );
+    if(!sale.rowCount){await client.query('ROLLBACK');return res.status(404).json({error:'Venda não encontrada.'});}
+    if(sale.rows[0].status!=='completed'){await client.query('ROLLBACK');return res.status(409).json({error:'A venda não está concluída e não pode ser cancelada.'});}
+    const items=await client.query(
+      `SELECT si.product_id,si.quantity FROM sale_items si
+       JOIN sales s ON s.id=si.sale_id WHERE s.id=$1 AND s.company_id=$2`,
+      [req.params.id,req.user.companyId]
+    );
+    for(const item of items.rows){
+      await client.query(
+        'UPDATE products SET stock=stock+$1 WHERE id=$2 AND company_id=$3',
+        [item.quantity,item.product_id,req.user.companyId]
+      );
+    }
+    await client.query('UPDATE sales SET status=$1 WHERE id=$2 AND company_id=$3',['cancelled',req.params.id,req.user.companyId]);
+    await client.query('COMMIT');
+    await audit(req,'sale.cancel','Venda cancelada e estoque devolvido',{table:'sales',id:req.params.id,branchId:sale.rows[0].branch_id});
+    res.json({message:'Venda cancelada; quantidades devolvidas ao estoque.',id:req.params.id});
+  } catch(error){await client.query('ROLLBACK');throw error}
+  finally{client.release()}
 }));
 
 app.use((req,res)=>res.status(404).json({error:'Rota não encontrada.'}));
 app.use((err,req,res,next)=>{
   console.error(err);
+  if(err.type==='entity.too.large') return res.status(413).json({error:'O corpo da solicitação excede o limite permitido.'});
+  if(err.type==='entity.parse.failed') return res.status(400).json({error:'JSON inválido.'});
   if (err.code==='23505') return res.status(409).json({error:'Já existe um registro com esses dados.'});
+  if (err.code==='23503') return res.status(400).json({error:'A referência informada não pertence a um registro válido desta empresa.'});
   res.status(500).json({error:'Erro interno. Consulte os logs do servidor.'});
 });
 const port=Number(process.env.PORT || 3001);
-app.listen(port,()=>console.log(`SEM NOME API rodando em http://localhost:${port}`));
+export default app;
+if(process.argv[1]&&pathToFileURL(process.argv[1]).href===import.meta.url){
+  app.listen(port,()=>console.log(`SEM NOME API rodando em http://localhost:${port}`));
+}

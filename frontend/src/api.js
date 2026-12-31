@@ -13,3 +13,18 @@ export async function api(path, options={}) {
   if(!response.ok) throw new Error(data.error || 'Não foi possível concluir a operação.');
   return data;
 }
+
+export async function downloadApi(path,fileName) {
+  const headers={};
+  if(getToken()) headers.Authorization=`Bearer ${getToken()}`;
+  const response=await fetch(`${BASE}${path}`,{headers});
+  if(!response.ok) {
+    const data=await response.json().catch(()=>({}));
+    throw new Error(data.error||'Não foi possível baixar o arquivo.');
+  }
+  const blob=await response.blob();
+  const url=URL.createObjectURL(blob);
+  const anchor=document.createElement('a');
+  anchor.href=url; anchor.download=fileName; document.body.appendChild(anchor); anchor.click(); anchor.remove();
+  URL.revokeObjectURL(url);
+}
