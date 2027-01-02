@@ -1,6 +1,78 @@
-import React,{useEffect,useState} from 'react';
-import { Building2,Users,ShieldCheck,Palette,GitBranch,ScrollText,DatabaseBackup,PlugZap,Landmark,Save,Plus,RefreshCcw,X } from 'lucide-react';
+import React,{useEffect,useRef,useState} from 'react';
+import { Building2,Users,ShieldCheck,Palette,GitBranch,ScrollText,DatabaseBackup,PlugZap,Landmark,Save,Plus,RefreshCcw,X,CalendarDays,ChevronLeft,ChevronRight } from 'lucide-react';
 import { api,downloadApi } from './api';
+
+const pad=n=>String(n).padStart(2,'0');
+const isoDate=d=>`${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}`;
+const fromIso=s=>{const [y,m,d]=s.split('-').map(Number);return new Date(y,m-1,d)};
+const addDays=(d,n)=>{const r=new Date(d);r.setDate(r.getDate()+n);return r};
+const formatDate=s=>s?fromIso(s).toLocaleDateString('pt-BR',{day:'2-digit',month:'short',year:'numeric'}):'Selecionar';
+
+function DateRangePicker({name='period',from='',to='',onChange}) {
+ const [open,setOpen]=useState(false),[start,setStart]=useState(from),[end,setEnd]=useState(to);
+ const [month,setMonth]=useState(()=>from?fromIso(from):new Date(new Date().getFullYear(),new Date().getMonth(),1));
+ const [choosing,setChoosing]=useState('start');
+ const ref=useRef(null);
+ useEffect(()=>{setStart(from);setEnd(to)},[from,to]);
+ useEffect(()=>{
+  if(!open)return;
+  function close(e){if(ref.current&&!ref.current.contains(e.target))setOpen(false)}
+  document.addEventListener('mousedown',close);
+  return()=>document.removeEventListener('mousedown',close);
+ },[open]);
+ function emit(nextStart,nextEnd){setStart(nextStart);setEnd(nextEnd);onChange?.({from:nextStart,to:nextEnd})}
+ function selectDate(date){
+  const value=isoDate(date);
+  if(choosing==='start'||(start&&end)){
+   emit(value,'');
+   setChoosing('end');
+  }else{
+   if(start&&value<start){emit(value,start);setChoosing('start')}else{emit(start,value);setChoosing('start');setOpen(false)}
+  }
+ }
+ function preset(days){const today=new Date();const first=days==='month'?new Date(today.getFullYear(),today.getMonth(),1):addDays(today,-(days-1));emit(isoDate(first),isoDate(today));setMonth(new Date(today.getFullYear(),today.getMonth(),1));setChoosing('start')}
+ const monthStart=new Date(month.getFullYear(),month.getMonth(),1);
+ const gridStart=new Date(monthStart);gridStart.setDate(1-gridStart.getDay());
+ const days=Array.from({length:42},(_,i)=>addDays(gridStart,i));
+ const isBetween=d=>start&&end&&isoDate(d)>=start&&isoDate(d)<=end;
+ const rangeLabel=start?`${formatDate(start)}${end?`  —  ${formatDate(end)}`:'  —  Selecione o fim'}`:'Selecione o período';
+ return <div className="date-range-picker" ref={ref}>
+  <input type="hidden" name={`${name}From`} value={start?`${start}T00:00:00`:''}/>
+  <input type="hidden" name={`${name}To`} value={end?`${end}T23:59:59`:''}/>
+  <button type="button" className={`date-range-trigger ${open?'open':''}`} onClick={()=>setOpen(v=>!v)} aria-expanded={open}>
+   <span className="date-range-icon"><CalendarDays size={17}/></span>
+   <span><small>PERÍODO</small><b>{rangeLabel}</b></span>
+   <ChevronRight className="date-range-chevron" size={16}/>
+  </button>
+  {open&&<div className="date-range-popover">
+   <aside className="date-presets">
+    <small>ATALHOS</small>
+    <button type="button" onClick={()=>preset(1)}>Hoje</button>
+    <button type="button" onClick={()=>preset(7)}>Últimos 7 dias</button>
+    <button type="button" onClick={()=>preset(30)}>Últimos 30 dias</button>
+    <button type="button" onClick={()=>preset('month')}>Este mês</button>
+   </aside>
+   <div className="date-calendar">
+    <div className="date-calendar-head">
+     <button type="button" aria-label="Mês anterior" onClick={()=>setMonth(new Date(month.getFullYear(),month.getMonth()-1,1))}><ChevronLeft size={16}/></button>
+     <b>{month.toLocaleDateString('pt-BR',{month:'long',year:'numeric'})}</b>
+     <button type="button" aria-label="Próximo mês" onClick={()=>setMonth(new Date(month.getFullYear(),month.getMonth()+1,1))}><ChevronRight size={16}/></button>
+    </div>
+    <div className="date-weekdays">{['D','S','T','Q','Q','S','S'].map((v,i)=><span key={i}>{v}</span>)}</div>
+    <div className="date-grid">
+     {days.map(d=>{
+      const value=isoDate(d),outside=d.getMonth()!=month.getMonth(),selected=value===start||value===end;
+      return <button type="button" key={value} className={`${outside?'outside':''} ${selected?'selected':''} ${isBetween(d)?'in-range':''}`} onClick={()=>selectDate(d)}>{d.getDate()}</button>;
+     })}
+    </div>
+    <div className="date-calendar-footer">
+     <span>{choosing==='start'?<b>Selecione a data inicial</b>:<b>Selecione a data final</b>}</span>
+     <button type="button" onClick={()=>{emit('','');setChoosing('start')}}>Limpar</button>
+    </div>
+   </div>
+  </div>}
+ </div>
+}
 
 const tabs=[
  ['company','Minha empresa',Building2],['users','Usuários e permissões',Users],['security','Segurança',ShieldCheck],
@@ -20,8 +92,8 @@ export default function Settings(){
    if(next==='branches')setList(await api('/settings/branches'));
    if(next==='audit')setList(await api('/settings/audit'));
    if(next==='security'){
-     const [sessions,history]=await Promise.all([api('/settings/security/sessions'),api('/settings/security/login-history')]);
-     setList(sessions);setData(history);
+     const [sessions,history,mfa]=await Promise.all([api('/settings/security/sessions'),api('/settings/security/login-history'),api('/settings/security/mfa/status')]);
+     setList(sessions);setData({history,mfaEnabled:mfa.enabled});
    }
    if(next==='backups')setList(await api('/settings/backups'));
    if(next==='integrations')setList(await api('/settings/integrations'));
@@ -98,11 +170,29 @@ export default function Settings(){
  }
  function Security(){
   async function change(e){e.preventDefault();const f=new FormData(e.currentTarget);try{await api('/settings/security/change-password',{method:'POST',body:JSON.stringify({currentPassword:f.get('currentPassword'),newPassword:f.get('newPassword')})});setMsg('Senha alterada. Faça login novamente.')}catch(e){setMsg(e.message)}}
+  async function setupMfa(){try{const setup=await api('/settings/security/mfa/setup',{method:'POST'});setData({...data,mfaSetup:setup});setMsg('MFA configurado. Leia o QR code ou use a chave secreta no autenticador e informe o código de 6 dígitos.')}catch(e){setMsg(e.message)}}
+  async function enableMfa(e){e.preventDefault();const f=new FormData(e.currentTarget);try{await api('/settings/security/mfa/enable',{method:'POST',body:JSON.stringify({code:f.get('code')})});setData({...data,mfaSetup:null,mfaEnabled:true});setMsg('MFA ativado com sucesso.')}catch(e){setMsg(e.message)}}
+  async function disableMfa(e){e.preventDefault();const f=new FormData(e.currentTarget);try{await api('/settings/security/mfa/disable',{method:'POST',body:JSON.stringify({code:f.get('code')})});setData({...data,mfaSetup:null,mfaEnabled:false});setMsg('MFA desativado.')}catch(e){setMsg(e.message)}}
   async function endAll(){try{await api('/settings/security/sessions/end-all',{method:'POST'});setMsg('Sessões encerradas.');await load('security')}catch(e){setMsg(e.message)}}
   async function endOne(id){try{await api(`/settings/security/sessions/${id}/end`,{method:'POST'});await load('security')}catch(e){setMsg(e.message)}}
   return <><form className="settings-form" onSubmit={change}><div className="settings-card-head"><div><h3>Alterar senha</h3><p>Use uma senha forte e única</p></div><ShieldCheck size={19}/></div><div className="form-grid">
    <label>Senha atual<input name="currentPassword" type="password" required/></label><label>Nova senha<input name="newPassword" type="password" minLength="10" required/></label>
-  </div><button className="primary">Alterar senha</button></form><div className="settings-card sessions"><div className="settings-card-head"><div><h3>Sessões ativas</h3><p>{list.length||0} registros recentes</p></div><button className="secondary" onClick={endAll}>Encerrar todas</button></div>{list.map(s=><div className="session-row" key={s.id}><div><b>{s.ip_address||'IP não identificado'}</b><small>{s.user_agent||'Navegador desconhecido'}</small></div>{s.active?<button className="row-action" onClick={()=>endOne(s.id)}>Encerrar</button>:<span className="pill-warn">Encerrada</span>}</div>)}</div><div className="settings-card sessions"><div className="settings-card-head"><div><h3>Histórico de acessos</h3><p>Tentativas realizadas nesta conta</p></div></div>{(data||[]).map(a=><div className="session-row" key={a.id}><div><b>{a.email}</b><small>{new Date(a.created_at).toLocaleString('pt-BR')} · {a.ip_address||'IP não identificado'}</small></div><span className={a.success?'live':'pill-warn'}>{a.success?'Sucesso':'Falha'}</span></div>)}</div></>
+  </div><button className="primary">Alterar senha</button></form>
+  <div className="settings-card">
+   <div className="settings-card-head"><div><h3>Autenticação multifator (MFA)</h3><p>Proteja o acesso com um código temporário do autenticador</p></div><ShieldCheck size={19}/></div>
+   {!data?.mfaEnabled&&<><button className="secondary" type="button" onClick={setupMfa}>Configurar MFA</button>{data?.mfaSetup&&<div className="form-grid" style={{marginTop:'16px'}}>
+    <label>Chave secreta<input readOnly value={data.mfaSetup.secret}/></label>
+    <label>URI do autenticador<input readOnly value={data.mfaSetup.uri}/></label>
+   </div>}{data?.mfaSetup&&<form className="form-grid" onSubmit={enableMfa} style={{marginTop:'16px'}}>
+    <label>Código de 6 dígitos<input name="code" inputMode="numeric" pattern="[0-9]{6}" maxLength="6" required/></label>
+    <button className="primary" type="submit">Ativar MFA</button>
+   </form>}</>}
+   {data?.mfaEnabled&&<form className="form-grid" onSubmit={disableMfa}>
+    <label>Código atual<input name="code" inputMode="numeric" pattern="[0-9]{6}" maxLength="6" required/></label>
+    <button className="secondary" type="submit">Desativar MFA</button>
+   </form>}
+  </div>
+  <div className="settings-card sessions"><div className="settings-card-head"><div><h3>Sessões ativas</h3><p>{list.length||0} registros recentes</p></div><button className="secondary" onClick={endAll}>Encerrar todas</button></div>{list.map(s=><div className="session-row" key={s.id}><div><b>{s.ip_address||'IP não identificado'}</b><small>{s.user_agent||'Navegador desconhecido'}</small></div>{s.active?<button className="row-action" onClick={()=>endOne(s.id)}>Encerrar</button>:<span className="pill-warn">Encerrada</span>}</div>)}</div>  <div className="settings-card sessions"><div className="settings-card-head"><div><h3>Histórico de acessos</h3><p>Tentativas realizadas nesta conta</p></div></div>{(Array.isArray(data?.history)?data.history:[]).map(a=><div className="session-row" key={a.id}><div><b>{a.email}</b><small>{new Date(a.created_at).toLocaleString('pt-BR')} · {a.ip_address||'IP não identificado'}</small></div><span className={a.success?'live':'pill-warn'}>{a.success?'Sucesso':'Falha'}</span></div>)}</div></>
  }
  function Branches(){
   async function create(e){e.preventDefault();const form=e.currentTarget;const f=new FormData(form);const body=JSON.stringify({name:f.get('name'),code:f.get('code'),address:f.get('address'),phone:f.get('phone'),email:f.get('email')});try{await api(editingBranch?`/settings/branches/${editingBranch.id}`:'/settings/branches',{method:editingBranch?'PUT':'POST',body});form.reset();setEditingBranch(null);setMsg(editingBranch?'Filial atualizada.':'Filial cadastrada.');await load('branches')}catch(e){setMsg(e.message)}}
@@ -112,8 +202,9 @@ export default function Settings(){
   </div><button className="primary">{editingBranch?'Salvar alterações':'Cadastrar filial'}</button>{editingBranch&&<button type="button" className="secondary" onClick={()=>setEditingBranch(null)}>Cancelar edição</button>}</form><div className="branch-grid">{list.map(b=><div className="branch-card" key={b.id}><Building2/><div><h3>{b.name}</h3><p>{b.address||'Endereço não informado'}</p></div><span className={`pill ${b.active?'pill-ok':'pill-warn'}`}>{b.active?'Ativa':'Inativa'}</span><button className="row-action" onClick={()=>setEditingBranch(b)}>Editar</button><button className="row-action" onClick={()=>toggle(b)}>{b.active?'Desativar':'Ativar'}</button></div>)}</div></>
  }
  function Audit(){
-  async function filter(e){e.preventDefault();const f=new FormData(e.currentTarget);const query=new URLSearchParams();if(f.get('from'))query.set('from',new Date(f.get('from')).toISOString());if(f.get('to'))query.set('to',new Date(f.get('to')).toISOString());if(f.get('type'))query.set('type',f.get('type'));try{setList(await api(`/settings/audit?${query.toString()}`))}catch(e){setMsg(e.message)}}
-  return <><form className="settings-form" onSubmit={filter}><div className="settings-card-head"><div><h3>Filtros de auditoria</h3><p>Pesquisa por período e tipo de atividade</p></div><ScrollText size={19}/></div><div className="form-grid"><label>Início<input name="from" type="datetime-local"/></label><label>Fim<input name="to" type="datetime-local"/></label><label className="span-2">Tipo de atividade<input name="type" placeholder="Ex.: product.create, auth.login"/></label></div><button className="primary">Pesquisar histórico</button></form><div className="settings-table"><table><thead><tr><th>DATA</th><th>OPERAÇÃO</th><th>USUÁRIO</th><th>DESCRIÇÃO</th><th>RESULTADO</th></tr></thead><tbody>{list.map(a=><tr key={a.id}><td>{new Date(a.created_at).toLocaleString('pt-BR')}</td><td>{a.operation_type}</td><td>{a.user_name||'Sistema'}</td><td>{a.description}</td><td><span className={`pill ${a.result==='success'?'pill-ok':'pill-warn'}`}>{a.result}</span></td></tr>)}</tbody></table></div></>}
+  const [range,setRange]=useState({from:'',to:''});
+  async function filter(e){e.preventDefault();const f=new FormData(e.currentTarget);const query=new URLSearchParams();if(f.get('periodFrom'))query.set('from',new Date(f.get('periodFrom')).toISOString());if(f.get('periodTo'))query.set('to',new Date(f.get('periodTo')).toISOString());if(f.get('type'))query.set('type',f.get('type'));try{setList(await api(`/settings/audit?${query.toString()}`))}catch(e){setMsg(e.message)}}
+  return <><form className="settings-form audit-filter" onSubmit={filter}><div className="settings-card-head"><div><h3>Filtros de auditoria</h3><p>Pesquisa por período e tipo de atividade</p></div><ScrollText size={19}/></div><div className="audit-filter-grid"><DateRangePicker name="period" from={range.from} to={range.to} onChange={setRange}/><label>Tipo de atividade<input name="type" placeholder="Ex.: product.create, auth.login"/></label></div><button className="primary">Pesquisar histórico</button></form><div className="settings-table"><table><thead><tr><th>DATA</th><th>OPERAÇÃO</th><th>USUÁRIO</th><th>DESCRIÇÃO</th><th>RESULTADO</th></tr></thead><tbody>{list.map(a=><tr key={a.id}><td>{new Date(a.created_at).toLocaleString('pt-BR')}</td><td>{a.operation_type}</td><td>{a.user_name||'Sistema'}</td><td>{a.description}</td><td><span className={`pill ${a.result==='success'?'pill-ok':'pill-warn'}`}>{a.result}</span></td></tr>)}</tbody></table></div></>}
  function Backups(){
   async function create(){try{const r=await api('/settings/backups',{method:'POST'});setMsg(`Backup concluído: ${r.fileName}`);await load('backups')}catch(e){setMsg(e.message)}}
   async function download(b){try{await downloadApi(`/settings/backups/${b.id}/download`,b.file_name)}catch(e){setMsg(e.message)}}

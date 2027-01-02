@@ -2,16 +2,18 @@ import express from 'express';
 import cors from 'cors';
 import helmet from 'helmet';
 import rateLimit from 'express-rate-limit';
-import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import { z } from 'zod';
 import dotenv from 'dotenv';
 import crypto from 'node:crypto';
+import cookieParser from 'cookie-parser';
+import { TOTP } from 'otpauth';
 import { pathToFileURL } from 'node:url';
 import { pool } from './db.js';
 import { authenticate } from './middleware.js';
 import { requirePermission,requirePlanModule } from './middleware.js';
 import { settingsRouter } from './settings.js';
+import { hashPassword, verifyPassword, passwordValid, encryptSensitive, decryptSensitive, setSessionCookies, clearSessionCookies, requireCsrf } from './security.js';
 
 dotenv.config();
 if (!process.env.JWT_SECRET || process.env.JWT_SECRET.length < 32) {
@@ -19,9 +21,29 @@ if (!process.env.JWT_SECRET || process.env.JWT_SECRET.length < 32) {
 }
 const app = express();
 app.set('trust proxy',1);
-app.use(helmet());
-app.use(cors({ origin: process.env.CLIENT_ORIGIN || 'http://localhost:5173' }));
-app.use(express.json({ limit: '50mb' }));
+app.disable('x-powered-by');
+app.use(helmet({
+  contentSecurityPolicy: {
+    directives: {
+      defaultSrc: ["'self'"],
+      scriptSrc: ["'self'"],
+      styleSrc: ["'self'", "'unsafe-inline'"],
+      imgSrc: ["'self'", 'data:', 'https:'],
+      connectSrc: ["'self'", process.env.CLIENT_ORIGIN || 'http://localhost:5173']
+    }
+  }
+}));
+const allowedOrigins = (process.env.CLIENT_ORIGIN || 'http://localhost:5173')
+  .split(',')
+  .map(origin => origin.trim())
+  .filter(Boolean);
+app.use(cors({ origin(origin, callback) {
+  if (!origin || allowedOrigins.includes(origin)) return callback(null, true);
+  return callback(new Error('Origem CORS não autorizada.'));
+}, credentials: true, methods: ['GET','POST','PUT','PATCH','DELETE','OPTIONS'] }));
+app.use(cookieParser());
+app.use(express.json({ limit: '1mb' }));
+app.use(requireCsrf);
 app.use('/api', rateLimit({ windowMs: 15 * 60 * 1000, limit: 300 }));
 app.use('/api/auth/login',rateLimit({windowMs:15*60*1000,limit:10,standardHeaders:true,legacyHeaders:false}));
 app.use('/api/auth/register',rateLimit({windowMs:60*60*1000,limit:5,standardHeaders:true,legacyHeaders:false}));
@@ -46,7 +68,8 @@ const registerSchema = z.object({
 });
 const loginSchema = z.object({
   email: z.string().trim().email().transform(v => v.toLowerCase()),
-  password: z.string().min(1).max(100)
+  password: z.string().min(1).max(100),
+  mfaCode: z.string().trim().regex(/^\d{6}$/).optional()
 });
 const productSchema = z.object({
   name: z.string().trim().min(2).max(180),
@@ -68,7 +91,7 @@ function issueToken(user) {
   return jwt.sign(
     { companyId: user.company_id, role: user.role, name: user.name },
     process.env.JWT_SECRET,
-    { subject: user.id, expiresIn: '8h', issuer: 'sem-nome' }
+    { subject: user.id, expiresIn: '15m', issuer: 'sem-nome', audience: 'sem-nome-web', algorithm: 'HS256' }
   );
 }
 
@@ -89,7 +112,7 @@ app.post('/api/auth/register', asyncRoute(async (req,res) => {
       return res.status(409).json({ error: 'Este e-mail já está cadastrado.' });
     }
     const company = await client.query('INSERT INTO companies(name) VALUES($1) RETURNING id,name', [companyName]);
-    const hash = await bcrypt.hash(password, 12);
+    const hash = await hashPassword(password);
     const result = await client.query(
       `INSERT INTO users(company_id,name,email,password_hash,role)
        VALUES($1,$2,$3,$4,'owner') RETURNING id,company_id,name,email,role`,
@@ -127,13 +150,14 @@ app.post('/api/auth/register', asyncRoute(async (req,res) => {
     );
     const user = result.rows[0];
     const token=issueToken(user);
+    const csrf=setSessionCookies(res,token);
     await client.query(
       `INSERT INTO user_sessions(company_id,user_id,token_hash,ip_address,user_agent,expires_at)
        VALUES($1,$2,$3,$4,$5,NOW()+INTERVAL '8 hours')`,
       [user.company_id,user.id,crypto.createHash('sha256').update(token).digest('hex'),req.ip||req.socket.remoteAddress||null,req.headers['user-agent']||null]
     );
     await client.query('COMMIT');
-    res.status(201).json({ token, user: { id:user.id,name:user.name,email:user.email,role:user.role }, company: company.rows[0] });
+    res.status(201).json({ token, csrfToken:csrf, user: { id:user.id,name:user.name,email:user.email,role:user.role }, company: company.rows[0] });
   } catch (e) {
     await client.query('ROLLBACK'); throw e;
   } finally { client.release(); }
@@ -142,9 +166,18 @@ app.post('/api/auth/register', asyncRoute(async (req,res) => {
 app.post('/api/auth/login', asyncRoute(async (req,res) => {
   const parsed = loginSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: 'Informe e-mail e senha válidos.' });
-  const { email,password } = parsed.data;
+  const { email,password,mfaCode } = parsed.data;
+  const ip=req.ip||req.socket.remoteAddress||null;
+  const originAttempts=await pool.query(
+    `SELECT COUNT(*)::int AS count FROM login_attempts
+     WHERE ip_address=$1 AND success=false AND created_at>NOW()-INTERVAL '15 minutes'`,
+    [ip]
+  );
+  if (originAttempts.rows[0].count >= 20) {
+    return res.status(429).json({error:'Muitas tentativas originadas deste dispositivo. Tente novamente mais tarde.'});
+  }
   const result = await pool.query(
-    `SELECT u.id,u.company_id,u.name,u.email,u.role,u.password_hash,u.active,u.blocked,u.locked_until,c.name AS company_name,c.status AS company_status
+    `SELECT u.id,u.company_id,u.name,u.email,u.role,u.password_hash,u.active,u.blocked,u.locked_until,u.mfa_enabled,u.mfa_secret_encrypted,c.name AS company_name,c.status AS company_status
      FROM users u JOIN companies c ON c.id=u.company_id WHERE u.email=$1`,
     [email]
   );
@@ -161,7 +194,7 @@ app.post('/api/auth/login', asyncRoute(async (req,res) => {
     await pool.query('INSERT INTO login_attempts(company_id,email,success,ip_address) VALUES($1,$2,false,$3)',[user.company_id,email,req.ip||req.socket.remoteAddress||null]);
     return res.status(423).json({error:'Conta bloqueada ou temporariamente inativa.'});
   }
-  if (!(await bcrypt.compare(password,user.password_hash))) {
+  if (!(await verifyPassword(password,user.password_hash))) {
     const attempts=await pool.query(
       `UPDATE users SET failed_login_attempts=failed_login_attempts+1,
        locked_until=CASE WHEN failed_login_attempts+1>=5 THEN NOW()+INTERVAL '15 minutes' ELSE locked_until END
@@ -170,11 +203,25 @@ app.post('/api/auth/login', asyncRoute(async (req,res) => {
     );
     await pool.query('INSERT INTO login_attempts(company_id,email,success,ip_address) VALUES($1,$2,false,$3)',[user.company_id,email,req.ip||req.socket.remoteAddress||null]);
     const locked=attempts.rows[0].locked_until && new Date(attempts.rows[0].locked_until)>new Date();
+    if (attempts.rows[0].failed_login_attempts >= 3) {
+      await new Promise(resolve => setTimeout(resolve, Math.min(2000, attempts.rows[0].failed_login_attempts * 250)));
+    }
     return res.status(locked?423:401).json({ error: locked?'Conta bloqueada por 15 minutos após tentativas excessivas.':'E-mail ou senha incorretos.' });
+  }
+  if (user.mfa_enabled) {
+    if (!mfaCode) return res.status(401).json({ error:'Informe o código MFA.' });
+    try {
+      const secret=decryptSensitive(user.mfa_secret_encrypted);
+      const valid=TOTP.validate({ secret, token:mfaCode, window:1 }) !== null;
+      if (!valid) return res.status(401).json({error:'Código MFA inválido.'});
+    } catch {
+      return res.status(503).json({error:'MFA indisponível. Configure a chave de criptografia.'});
+    }
   }
   await pool.query('UPDATE users SET failed_login_attempts=0,locked_until=NULL,last_login_at=NOW() WHERE id=$1',[user.id]);
   await pool.query('INSERT INTO login_attempts(company_id,email,success,ip_address) VALUES($1,$2,true,$3)',[user.company_id,email,req.ip||req.socket.remoteAddress||null]);
   const token=issueToken(user);
+  const csrf=setSessionCookies(res,token);
   await pool.query(
     `INSERT INTO user_sessions(company_id,user_id,token_hash,ip_address,user_agent,expires_at)
      VALUES($1,$2,$3,$4,$5,NOW()+INTERVAL '8 hours')`,
@@ -185,7 +232,47 @@ app.post('/api/auth/login', asyncRoute(async (req,res) => {
      VALUES($1,$2,'auth.login','Login realizado','success',$3)`,
     [user.company_id,user.id,req.ip||req.socket.remoteAddress||null]
   );
-  res.json({ token, user: { id:user.id,name:user.name,email:user.email,role:user.role }, company: { id:user.company_id,name:user.company_name } });
+  res.json({ token, csrfToken:csrf, user: { id:user.id,name:user.name,email:user.email,role:user.role }, company: { id:user.company_id,name:user.company_name } });
+}));
+
+app.post('/api/auth/forgot-password', asyncRoute(async (req,res) => {
+  const parsed=z.object({email:z.string().trim().email().max(180).transform(v=>v.toLowerCase())}).safeParse(req.body);
+  if (parsed.success) {
+    const found=await pool.query('SELECT id,company_id FROM users WHERE email=$1 AND active=true',[parsed.data.email]);
+    if (found.rowCount) {
+      const token=crypto.randomBytes(32).toString('base64url');
+      const tokenHash=crypto.createHash('sha256').update(token).digest('hex');
+      await pool.query(
+        `INSERT INTO password_reset_tokens(company_id,user_id,token_hash,expires_at)
+         VALUES($1,$2,$3,NOW()+INTERVAL '30 minutes')`,
+        [found.rows[0].company_id,found.rows[0].id,tokenHash]
+      );
+      if (process.env.NODE_ENV !== 'test') console.log(`Password reset token generated for ${parsed.data.email}`);
+    }
+  }
+  res.json({message:'Se o e-mail estiver cadastrado, enviaremos instruções de recuperação.'});
+}));
+
+app.post('/api/auth/reset-password', asyncRoute(async (req,res) => {
+  const parsed=z.object({
+    token:z.string().min(32).max(128),
+    password:z.string().min(10).max(100)
+  }).safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({error:'Dados de recuperação inválidos.'});
+  if (!passwordValid(parsed.data.password)) return res.status(400).json({error:'A senha deve ter 10 caracteres e incluir maiúscula, minúscula, número e símbolo.'});
+  const tokenHash=crypto.createHash('sha256').update(parsed.data.token).digest('hex');
+  const reset=await pool.query(
+    `SELECT id,company_id,user_id FROM password_reset_tokens
+     WHERE token_hash=$1 AND used_at IS NULL AND expires_at>NOW()
+     LIMIT 1`,
+    [tokenHash]
+  );
+  if (!reset.rowCount) return res.status(400).json({error:'Token inválido ou expirado.'});
+  const hash=await hashPassword(parsed.data.password);
+  await pool.query('UPDATE users SET password_hash=$1,failed_login_attempts=0,locked_until=NULL,updated_at=NOW() WHERE id=$2 AND company_id=$3',[hash,reset.rows[0].user_id,reset.rows[0].company_id]);
+  await pool.query('UPDATE password_reset_tokens SET used_at=NOW() WHERE id=$1',[reset.rows[0].id]);
+  await pool.query('UPDATE user_sessions SET active=false,ended_at=NOW() WHERE user_id=$1 AND company_id=$2',[reset.rows[0].user_id,reset.rows[0].company_id]);
+  res.json({message:'Senha redefinida. Faça login novamente.'});
 }));
 
 app.get('/api/me', authenticate, asyncRoute(async (req,res) => {

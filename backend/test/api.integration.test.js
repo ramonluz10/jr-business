@@ -60,6 +60,13 @@ test('registration sessions, tenant isolation, and permission denial work end to
     assert.equal(ownerB.status,201);
     companyIds.push(ownerB.data.company.id);
 
+    const foreignProduct=await request('/products',{
+      method:'POST',
+      headers:{Authorization:`Bearer ${ownerB.data.token}`},
+      body:JSON.stringify({name:'Foreign restore target',price:17,stock:4})
+    });
+    assert.equal(foreignProduct.status,201);
+
     const otherTenant=await request('/products',{
       headers:{Authorization:`Bearer ${ownerB.data.token}`}
     });
@@ -140,6 +147,47 @@ test('registration sessions, tenant isolation, and permission denial work end to
     });
     assert.equal(denied.status,403);
 
+    const administrator=await request('/settings/users',{
+      method:'POST',
+      headers:{Authorization:`Bearer ${ownerA.data.token}`},
+      body:JSON.stringify({
+        name:'Test Administrator',
+        email:`administrator-${suffix}@example.test`,
+        password:'Strong!Pass12345',
+        role:'administrator'
+      })
+    });
+    assert.equal(administrator.status,201);
+    const administratorLogin=await request('/auth/login',{
+      method:'POST',
+      body:JSON.stringify({email:`administrator-${suffix}@example.test`,password:'Strong!Pass12345'})
+    });
+    assert.equal(administratorLogin.status,200);
+    const adminHeaders={Authorization:`Bearer ${administratorLogin.data.token}`};
+    const privilegeGrant=await request('/settings/users',{
+      method:'POST',
+      headers:adminHeaders,
+      body:JSON.stringify({
+        name:'Escalation Attempt',
+        email:`escalation-${suffix}@example.test`,
+        password:'Strong!Pass12345',
+        role:'administrator'
+      })
+    });
+    assert.equal(privilegeGrant.status,403);
+    const ownerPromotion=await request(`/settings/users/${seller.data.id}`,{
+      method:'PUT',
+      headers:adminHeaders,
+      body:JSON.stringify({role:'admin'})
+    });
+    assert.equal(ownerPromotion.status,403);
+    const ownerPasswordReset=await request(`/settings/users/${ownerA.data.user.id}/reset-password`,{
+      method:'POST',
+      headers:adminHeaders,
+      body:JSON.stringify({password:'Changed!Pass12345'})
+    });
+    assert.equal(ownerPasswordReset.status,403);
+
     const backup=await request('/settings/backups',{
       method:'POST',
       headers:{Authorization:`Bearer ${ownerA.data.token}`}
@@ -151,6 +199,26 @@ test('registration sessions, tenant isolation, and permission denial work end to
     assert.equal(backupFile.status,200);
     assert.equal(backupFile.data.companyId,ownerA.data.company.id);
     assert.equal('password_hash' in backupFile.data.data.users[0],false);
+    const forgedPayload=JSON.parse(JSON.stringify(backupFile.data));
+    forgedPayload.data.products.push({
+      ...foreignProduct.data,
+      name:'Modified through foreign restore',
+      company_id:ownerA.data.company.id
+    });
+    const forgedRestore=await request('/settings/backups/restore',{
+      method:'POST',
+      headers:{Authorization:`Bearer ${ownerA.data.token}`},
+      body:JSON.stringify({
+        confirmation:'RESTAURAR',
+        sha256:crypto.createHash('sha256').update(JSON.stringify(forgedPayload)).digest('hex'),
+        payload:forgedPayload
+      })
+    });
+    assert.equal(forgedRestore.status,400);
+    const foreignProductAfterRestore=await request('/products',{
+      headers:{Authorization:`Bearer ${ownerB.data.token}`}
+    });
+    assert.equal(foreignProductAfterRestore.data.find(item=>item.id===foreignProduct.data.id)?.name,'Foreign restore target');
     const restore=await request('/settings/backups/restore',{
       method:'POST',
       headers:{Authorization:`Bearer ${ownerA.data.token}`},

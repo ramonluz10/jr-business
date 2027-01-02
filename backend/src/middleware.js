@@ -4,10 +4,14 @@ import { pool } from './db.js';
 
 export async function authenticate(req, res, next) {
   const header = req.headers.authorization || '';
-  const token = header.startsWith('Bearer ') ? header.slice(7) : null;
+  const token = header.startsWith('Bearer ') ? header.slice(7) : req.cookies?.jr_session || null;
   if (!token) return res.status(401).json({ error: 'Faça login para continuar.' });
   try {
-    const payload = jwt.verify(token, process.env.JWT_SECRET);
+    const payload = jwt.verify(token, process.env.JWT_SECRET, {
+      algorithms: ['HS256'],
+      issuer: 'sem-nome',
+      audience: 'sem-nome-web'
+    });
     req.user = { id: payload.sub, companyId: payload.companyId, role: payload.role, name: payload.name };
     if (!req.user.companyId) throw new Error('Invalid tenant');
     const user=await pool.query(

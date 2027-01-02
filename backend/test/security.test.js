@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
-import { passwordValid } from '../src/settings.js';
+import { canAssignUserRole, passwordValid } from '../src/settings.js';
 
 test('password complexity requires uppercase, lowercase, number and symbol', () => {
   assert.equal(passwordValid('Senha!12345'), true);
@@ -9,6 +9,17 @@ test('password complexity requires uppercase, lowercase, number and symbol', () 
   assert.equal(passwordValid('SENHA!12345'), false);
   assert.equal(passwordValid('Senha12345'), false);
   assert.equal(passwordValid('S!a1'), false);
+});
+
+test('only owners can assign or modify privileged roles', () => {
+  assert.equal(canAssignUserRole('owner','administrator'), true);
+  assert.equal(canAssignUserRole('owner','manager'), true);
+  assert.equal(canAssignUserRole('administrator','manager'), true);
+  assert.equal(canAssignUserRole('administrator','admin'), false);
+  assert.equal(canAssignUserRole('administrator','administrator'), false);
+  assert.equal(canAssignUserRole('administrator','seller','owner'), false);
+  assert.equal(canAssignUserRole('owner','owner'), false);
+  assert.equal(canAssignUserRole('administrator','custom-role'), false);
 });
 
 test('schema includes isolated tenant tables and permission tables', async () => {

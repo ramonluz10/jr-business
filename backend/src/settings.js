@@ -1,12 +1,22 @@
 import express from 'express';
-import bcrypt from 'bcryptjs';
 import crypto from 'node:crypto';
 import { z } from 'zod';
+import { TOTP, Secret } from 'otpauth';
 import { pool } from './db.js';
 import { authenticate } from './middleware.js';
+import { hashPassword, verifyPassword, encryptSensitive, decryptSensitive, clearSessionCookies } from './security.js';
 
 export const settingsRouter = express.Router();
 settingsRouter.use(authenticate);
+
+const assignableUserRoles = ['admin','administrator','manager','seller','stock','finance','employee'];
+const privilegedUserRoles = new Set(['owner','admin','administrator']);
+
+export function canAssignUserRole(actorRole, role, currentRole = null) {
+  if (!assignableUserRoles.includes(role)) return false;
+  if (actorRole === 'owner') return true;
+  return !privilegedUserRoles.has(role) && !privilegedUserRoles.has(currentRole);
+}
 
 const asyncRoute = fn => (req,res,next) => Promise.resolve(fn(req,res,next)).catch(next);
 
@@ -98,16 +108,17 @@ settingsRouter.post('/users', asyncRoute(async (req,res) => {
   if (!await checkPlanLimit(req.user.companyId,'users',res)) return;
   const s=z.object({
     name:z.string().trim().min(2).max(120),email:z.string().trim().email().transform(v=>v.toLowerCase()),
-    password:z.string().min(10).max(100),role:z.string().trim().min(2).max(30),
+    password:z.string().min(10).max(100),role:z.enum(assignableUserRoles),
     department:z.string().trim().max(120).optional().default(''),branchId:z.string().uuid().nullable().optional()
   }).safeParse(req.body);
   if (!s.success) return res.status(400).json({error:s.error.issues[0].message});
+  if (!canAssignUserRole(req.user.role,s.data.role)) return res.status(403).json({error:'Somente o proprietário pode atribuir perfil administrativo.'});
   if (!passwordValid(s.data.password)) return res.status(400).json({error:'A senha deve ter 10 caracteres, maiúscula, minúscula, número e símbolo.'});
   if (s.data.branchId) {
     const b=await pool.query('SELECT id FROM branches WHERE id=$1 AND company_id=$2',[s.data.branchId,req.user.companyId]);
     if (!b.rowCount) return res.status(400).json({error:'Filial inválida.'});
   }
-  const hash=await bcrypt.hash(s.data.password,12);
+  const hash=await hashPassword(s.data.password);
   const r=await pool.query(
     `INSERT INTO users(company_id,name,email,password_hash,role,department,branch_id)
      VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING id,name,email,role,department,branch_id,active,blocked`,
@@ -120,7 +131,7 @@ settingsRouter.post('/users', asyncRoute(async (req,res) => {
 settingsRouter.put('/users/:id', asyncRoute(async (req,res) => {
   if (!await requireAdmin(req,res)) return;
   const s=z.object({
-    name:z.string().trim().min(2).max(120).optional(),role:z.string().trim().min(2).max(30).optional(),
+    name:z.string().trim().min(2).max(120).optional(),role:z.enum(assignableUserRoles).optional(),
     department:z.string().trim().max(120).optional(),branchId:z.string().uuid().nullable().optional(),
     active:z.boolean().optional(),blocked:z.boolean().optional()
   }).safeParse(req.body);
@@ -134,8 +145,13 @@ settingsRouter.put('/users/:id', asyncRoute(async (req,res) => {
     return res.status(400).json({error:'Não é permitido bloquear, desativar ou rebaixar sua própria conta.'});
   }
   const target=await pool.query('SELECT role FROM users WHERE id=$1 AND company_id=$2',[req.params.id,req.user.companyId]);
-  if(target.rows[0]?.role==='owner'&&req.user.role!=='owner'){
-    return res.status(403).json({error:'Somente o proprietário pode alterar a conta do proprietário.'});
+  if (!target.rowCount) return res.status(404).json({error:'Usuário não encontrado.'});
+  if (privilegedUserRoles.has(target.rows[0].role) && req.user.role!=='owner' &&
+      (d.role!==undefined || d.active!==undefined || d.blocked!==undefined)) {
+    return res.status(403).json({error:'Somente o proprietário pode alterar o perfil ou a situação de uma conta administrativa.'});
+  }
+  if (d.role!==undefined && !canAssignUserRole(req.user.role,d.role,target.rows[0].role)) {
+    return res.status(403).json({error:'Somente o proprietário pode atribuir ou alterar perfis administrativos.'});
   }
   const r=await pool.query(
     `UPDATE users SET name=COALESCE($1,name),role=COALESCE($2,role),department=COALESCE($3,department),
@@ -155,7 +171,12 @@ settingsRouter.post('/users/:id/reset-password', asyncRoute(async (req,res) => {
   if (!await requireAdmin(req,res)) return;
   const s=z.object({password:z.string().min(10).max(100)}).safeParse(req.body);
   if (!s.success || !passwordValid(s.data.password)) return res.status(400).json({error:'Senha não atende às regras de complexidade.'});
-  const hash=await bcrypt.hash(s.data.password,12);
+  const target=await pool.query('SELECT role FROM users WHERE id=$1 AND company_id=$2',[req.params.id,req.user.companyId]);
+  if (!target.rowCount) return res.status(404).json({error:'Usuário não encontrado.'});
+  if (privilegedUserRoles.has(target.rows[0].role) && req.user.role!=='owner') {
+    return res.status(403).json({error:'Somente o proprietário pode redefinir a senha de uma conta administrativa.'});
+  }
+  const hash=await hashPassword(s.data.password);
   const r=await pool.query('UPDATE users SET password_hash=$1,failed_login_attempts=0,locked_until=NULL,updated_at=NOW() WHERE id=$2 AND company_id=$3 RETURNING id',[hash,req.params.id,req.user.companyId]);
   if (!r.rowCount) return res.status(404).json({error:'Usuário não encontrado.'});
   await pool.query('UPDATE user_sessions SET active=false,ended_at=NOW() WHERE user_id=$1 AND company_id=$2',[req.params.id,req.user.companyId]);
@@ -238,12 +259,56 @@ settingsRouter.post('/security/change-password', asyncRoute(async (req,res) => {
   const s=z.object({currentPassword:z.string().min(1).max(100),newPassword:z.string().min(10).max(100)}).safeParse(req.body);
   if (!s.success || !passwordValid(s.data.newPassword)) return res.status(400).json({error:'A nova senha deve ter 10 caracteres e incluir maiúscula, minúscula, número e símbolo.'});
   const u=await pool.query('SELECT password_hash FROM users WHERE id=$1 AND company_id=$2',[req.user.id,req.user.companyId]);
-  if (!u.rowCount || !(await bcrypt.compare(s.data.currentPassword,u.rows[0].password_hash))) return res.status(400).json({error:'Senha atual incorreta.'});
-  const hash=await bcrypt.hash(s.data.newPassword,12);
+  if (!u.rowCount || !(await verifyPassword(s.data.currentPassword,u.rows[0].password_hash))) return res.status(400).json({error:'Senha atual incorreta.'});
+  const hash=await hashPassword(s.data.newPassword);
   await pool.query('UPDATE users SET password_hash=$1,updated_at=NOW() WHERE id=$2 AND company_id=$3',[hash,req.user.id,req.user.companyId]);
   await pool.query('UPDATE user_sessions SET active=false,ended_at=NOW() WHERE user_id=$1 AND company_id=$2',[req.user.id,req.user.companyId]);
   await audit(req,'security.password_change','Usuário alterou sua própria senha');
   res.json({message:'Senha alterada. Faça login novamente.'});
+}));
+
+settingsRouter.get('/security/mfa/status', asyncRoute(async (req,res) => {
+ const u=await pool.query('SELECT mfa_enabled FROM users WHERE id=$1 AND company_id=$2',[req.user.id,req.user.companyId]);
+ if (!u.rowCount) return res.status(404).json({error:'Usuário não encontrado.'});
+ res.json({enabled:u.rows[0].mfa_enabled});
+}));
+
+settingsRouter.post('/security/mfa/setup', asyncRoute(async (req,res) => {
+  const u=await pool.query('SELECT email FROM users WHERE id=$1 AND company_id=$2',[req.user.id,req.user.companyId]);
+  if (!u.rowCount) return res.status(404).json({error:'Usuário não encontrado.'});
+  const secret=new Secret({size:20});
+  const totp=new TOTP({issuer:'SEM NOME',label:u.rows[0].email,algorithm:'SHA1',digits:6,period:30,secret});
+  await pool.query(
+    'UPDATE users SET mfa_secret_encrypted=$1,mfa_enabled=false,updated_at=NOW() WHERE id=$2 AND company_id=$3',
+    [encryptSensitive(secret.base32),req.user.id,req.user.companyId]
+  );
+  res.json({secret:secret.base32,uri:totp.toString()});
+}));
+
+settingsRouter.post('/security/mfa/enable', asyncRoute(async (req,res) => {
+  const s=z.object({code:z.string().trim().regex(/^\d{6}$/)}).safeParse(req.body);
+  if (!s.success) return res.status(400).json({error:'Código MFA inválido.'});
+  const u=await pool.query('SELECT mfa_secret_encrypted FROM users WHERE id=$1 AND company_id=$2',[req.user.id,req.user.companyId]);
+  if (!u.rowCount || !u.rows[0]?.mfa_secret_encrypted) return res.status(400).json({error:'Configure o MFA primeiro.'});
+  const secret=decryptSensitive(u.rows[0].mfa_secret_encrypted);
+  const valid=TOTP.validate({secret,token:s.data.code,window:1})!==null;
+  if (!valid) return res.status(400).json({error:'Código MFA incorreto.'});
+  await pool.query('UPDATE users SET mfa_enabled=true,updated_at=NOW() WHERE id=$1 AND company_id=$2',[req.user.id,req.user.companyId]);
+  await audit(req,'security.mfa_enabled','Autenticação multifator ativada');
+  res.json({message:'MFA ativado.'});
+}));
+
+settingsRouter.post('/security/mfa/disable', asyncRoute(async (req,res) => {
+  const s=z.object({code:z.string().trim().regex(/^\d{6}$/)}).safeParse(req.body);
+  if (!s.success) return res.status(400).json({error:'Código MFA inválido.'});
+  const u=await pool.query('SELECT mfa_secret_encrypted,mfa_enabled FROM users WHERE id=$1 AND company_id=$2',[req.user.id,req.user.companyId]);
+  if (!u.rowCount || !u.rows[0].mfa_enabled) return res.status(400).json({error:'MFA já está desativado.'});
+  const secret=decryptSensitive(u.rows[0].mfa_secret_encrypted);
+  const valid=TOTP.validate({secret,token:s.data.code,window:1})!==null;
+  if (!valid) return res.status(400).json({error:'Código MFA incorreto.'});
+  await pool.query('UPDATE users SET mfa_enabled=false,mfa_secret_encrypted=NULL,updated_at=NOW() WHERE id=$1 AND company_id=$2',[req.user.id,req.user.companyId]);
+  await audit(req,'security.mfa_disabled','Autenticação multifator desativada');
+  res.json({message:'MFA desativado.'});
 }));
 
 settingsRouter.get('/security/sessions', asyncRoute(async (req,res) => {
@@ -290,6 +355,7 @@ settingsRouter.post('/security/logout', asyncRoute(async (req,res) => {
     );
   }
   await audit(req,'auth.logout','Logout realizado');
+  clearSessionCookies(res);
   res.json({message:'Logout realizado.'});
 }));
 
@@ -474,19 +540,58 @@ settingsRouter.post('/backups/restore', asyncRoute(async (req,res) => {
     confirmation:z.literal('RESTAURAR'),
     sha256:z.string().length(64),
     payload:z.object({format:z.literal('sem-nome-backup'),version:z.literal(1),createdAt:z.string().datetime(),companyId:z.string().uuid(),data:z.object({
-      company:z.array(z.any()),users:z.array(z.any()),branches:z.array(z.any()),products:z.array(z.any()),
-      customers:z.array(z.any()),sales:z.array(z.any()),saleItems:z.array(z.any()).default([]),preferences:z.array(z.any()),
+      company:z.array(z.any()),users:z.array(z.object({id:z.string().uuid(),branch_id:z.string().uuid().nullable().optional()}).passthrough()),
+      branches:z.array(z.object({id:z.string().uuid()}).passthrough()),
+      products:z.array(z.object({id:z.string().uuid(),branch_id:z.string().uuid().nullable().optional()}).passthrough()),
+      customers:z.array(z.object({id:z.string().uuid(),branch_id:z.string().uuid().nullable().optional()}).passthrough()),
+      sales:z.array(z.object({id:z.string().uuid(),branch_id:z.string().uuid().nullable().optional(),customer_id:z.string().uuid().nullable().optional(),user_id:z.string().uuid().optional()}).passthrough()),
+      saleItems:z.array(z.object({id:z.string().uuid(),sale_id:z.string().uuid(),product_id:z.string().uuid()}).passthrough()).default([]),preferences:z.array(z.any()),
       rolePermissions:z.array(z.any()).default([]),userPermissions:z.array(z.any()).default([]),integrations:z.array(z.any()).default([]),audit:z.array(z.any())
     })})
   }).safeParse(req.body);
   if (!s.success) return res.status(400).json({error:'Confirmação, integridade ou formato do backup inválido.'});
   if (s.data.payload.companyId!==req.user.companyId) return res.status(403).json({error:'O backup pertence a outra empresa.'});
-  const canonical=JSON.stringify(s.data.payload);
+  if (req.user.role!=='owner' && s.data.payload.data.users.some(user=>privilegedUserRoles.has(user.role))) {
+    return res.status(403).json({error:'Somente o proprietário pode restaurar contas com perfil administrativo.'});
+  }
+  const canonical=JSON.stringify(req.body.payload);
   if (crypto.createHash('sha256').update(canonical).digest('hex')!==s.data.sha256) return res.status(400).json({error:'SHA-256 do backup não confere.'});
   const client=await pool.connect();
   try {
     await client.query('BEGIN');
     const d=s.data.payload.data;
+    const foreignIds=await Promise.all([
+      client.query(
+        'SELECT id FROM branches WHERE id=ANY($1::uuid[]) AND company_id<>$2',
+        [[...d.branches.map(row=>row.id),...d.users.map(row=>row.branch_id),...d.products.map(row=>row.branch_id),
+          ...d.customers.map(row=>row.branch_id),...d.sales.map(row=>row.branch_id)].filter(Boolean),req.user.companyId]
+      ),
+      client.query(
+        'SELECT id FROM products WHERE id=ANY($1::uuid[]) AND company_id<>$2',
+        [[...d.products.map(row=>row.id),...d.saleItems.map(row=>row.product_id)],req.user.companyId]
+      ),
+      client.query(
+        'SELECT id FROM customers WHERE id=ANY($1::uuid[]) AND company_id<>$2',
+        [[...d.customers.map(row=>row.id),...d.sales.map(row=>row.customer_id)].filter(Boolean),req.user.companyId]
+      ),
+      client.query(
+        'SELECT id FROM sales WHERE id=ANY($1::uuid[]) AND company_id<>$2',
+        [[...d.sales.map(row=>row.id),...d.saleItems.map(row=>row.sale_id)],req.user.companyId]
+      ),
+      client.query(
+        'SELECT id FROM users WHERE id=ANY($1::uuid[]) AND company_id<>$2',
+        [d.sales.map(row=>row.user_id).filter(Boolean),req.user.companyId]
+      ),
+      client.query(
+        `SELECT si.id FROM sale_items si JOIN sales s ON s.id=si.sale_id
+         WHERE si.id=ANY($1::uuid[]) AND s.company_id<>$2`,
+        [d.saleItems.map(row=>row.id),req.user.companyId]
+      )
+    ]);
+    if (foreignIds.some(result=>result.rowCount)) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({error:'O backup contém IDs pertencentes a outra empresa.'});
+    }
     for (const company of d.company) {
       await client.query(
         `UPDATE companies SET name=COALESCE($1,name),trading_name=$2,legal_name=$3,tax_id=$4,
@@ -502,7 +607,8 @@ settingsRouter.post('/backups/restore', asyncRoute(async (req,res) => {
         `INSERT INTO branches(id,company_id,name,code,address,phone,email,active)
          VALUES($1,$2,$3,$4,$5,$6,$7,$8)
          ON CONFLICT(id) DO UPDATE SET name=EXCLUDED.name,code=EXCLUDED.code,address=EXCLUDED.address,
-         phone=EXCLUDED.phone,email=EXCLUDED.email,active=EXCLUDED.active,updated_at=NOW()`,
+         phone=EXCLUDED.phone,email=EXCLUDED.email,active=EXCLUDED.active,updated_at=NOW()
+         WHERE branches.company_id=EXCLUDED.company_id`,
         [branch.id,req.user.companyId,branch.name,branch.code,branch.address,branch.phone,branch.email,branch.active]
       );
     }
@@ -511,7 +617,8 @@ settingsRouter.post('/backups/restore', asyncRoute(async (req,res) => {
         `INSERT INTO products(id,company_id,branch_id,name,sku,price,cost,stock,min_stock,active)
          VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
          ON CONFLICT(id) DO UPDATE SET name=EXCLUDED.name,sku=EXCLUDED.sku,price=EXCLUDED.price,
-         cost=EXCLUDED.cost,stock=EXCLUDED.stock,min_stock=EXCLUDED.min_stock,active=EXCLUDED.active,branch_id=EXCLUDED.branch_id`,
+         cost=EXCLUDED.cost,stock=EXCLUDED.stock,min_stock=EXCLUDED.min_stock,active=EXCLUDED.active,branch_id=EXCLUDED.branch_id
+         WHERE products.company_id=EXCLUDED.company_id`,
         [product.id,req.user.companyId,product.branch_id||null,product.name,product.sku,product.price,product.cost,
          product.stock,product.min_stock,product.active]
       );
@@ -521,7 +628,8 @@ settingsRouter.post('/backups/restore', asyncRoute(async (req,res) => {
         `INSERT INTO customers(id,company_id,branch_id,name,email,phone,active)
          VALUES($1,$2,$3,$4,$5,$6,$7)
          ON CONFLICT(id) DO UPDATE SET name=EXCLUDED.name,email=EXCLUDED.email,phone=EXCLUDED.phone,
-         branch_id=EXCLUDED.branch_id,active=EXCLUDED.active`,
+         branch_id=EXCLUDED.branch_id,active=EXCLUDED.active
+         WHERE customers.company_id=EXCLUDED.company_id`,
         [customer.id,req.user.companyId,customer.branch_id||null,customer.name,customer.email,customer.phone,customer.active!==false]
       );
     }
@@ -537,7 +645,8 @@ settingsRouter.post('/backups/restore', asyncRoute(async (req,res) => {
         `INSERT INTO sales(id,company_id,branch_id,customer_id,user_id,total,status,created_at)
          VALUES($1,$2,$3,$4,$5,$6,$7,$8)
          ON CONFLICT(id) DO UPDATE SET branch_id=EXCLUDED.branch_id,customer_id=EXCLUDED.customer_id,
-         total=EXCLUDED.total,status=EXCLUDED.status,created_at=EXCLUDED.created_at`,
+         total=EXCLUDED.total,status=EXCLUDED.status,created_at=EXCLUDED.created_at
+         WHERE sales.company_id=EXCLUDED.company_id`,
         [sale.id,req.user.companyId,sale.branch_id||null,sale.customer_id,sale.user_id,sale.total,sale.status,sale.created_at]
       );
     }

@@ -5,13 +5,14 @@ import Settings from './Settings';
 
 const money=v=>Number(v||0).toLocaleString('pt-BR',{style:'currency',currency:'BRL'});
 function Auth({onDone}) {
- const [mode,setMode]=useState('login'),[form,setForm]=useState({companyName:'',name:'',email:'',password:''}),[error,setError]=useState(''),[busy,setBusy]=useState(false);
+ const [mode,setMode]=useState('login'),[form,setForm]=useState({companyName:'',name:'',email:'',password:'',mfaCode:''}),[error,setError]=useState(''),[busy,setBusy]=useState(false);
  const change=e=>setForm({...form,[e.target.name]:e.target.value});
- async function submit(e){e.preventDefault();setError('');setBusy(true);try{const data=await api(mode==='login'?'/auth/login':'/auth/register',{method:'POST',body:JSON.stringify(form)});setSession(data);onDone();}catch(err){setError(err.message)}finally{setBusy(false)}}
+ async function submit(e){e.preventDefault();setError('');setBusy(true);try{const payload={...form};if(!payload.mfaCode)delete payload.mfaCode;const data=await api(mode==='login'?'/auth/login':'/auth/register',{method:'POST',body:JSON.stringify(payload)});setSession(data);onDone();}catch(err){setError(err.message)}finally{setBusy(false)}}
  return <div className="auth-wrap"><div className="auth-card"><div className="brand-mark">S<span>N</span></div><div className="eyebrow">PLATAFORMA DE GESTÃO EMPRESARIAL</div><h1>{mode==='login'?'Bem-vindo de volta':'Crie seu ambiente'}</h1><p className="muted">{mode==='login'?'Acesse o painel de gestão da sua empresa.':'Cadastre sua empresa e comece a organizar sua operação.'}</p><form onSubmit={submit} className="form">
  {mode==='register'&&<><label>Nome da empresa<input name="companyName" value={form.companyName} onChange={change} required minLength="2" placeholder="Ex.: Minha Empresa"/></label><label>Seu nome<input name="name" value={form.name} onChange={change} required placeholder="Nome completo"/></label></>}
  <label>E-mail<input type="email" name="email" value={form.email} onChange={change} required placeholder="voce@empresa.com"/></label>
  <label>Senha<input type="password" name="password" value={form.password} onChange={change} required minLength={mode==='register'?10:1} placeholder={mode==='register'?'Mínimo de 10 caracteres':'Sua senha'}/></label>
+ {mode==='login'&&<label>Código MFA <span className="muted">(somente quando ativado)</span><input name="mfaCode" value={form.mfaCode} onChange={change} inputMode="numeric" pattern="[0-9]{6}" maxLength="6" placeholder="000000"/></label>}
  {error&&<div className="error">{error}</div>}<button className="primary full" disabled={busy}>{busy?'Aguarde...':mode==='login'?'Entrar na plataforma':'Criar empresa'}</button></form>
  <button className="link-btn" onClick={()=>{setMode(mode==='login'?'register':'login');setError('')}}>{mode==='login'?'Primeiro acesso? Criar empresa':'Já possui uma conta? Entrar'}</button><div className="auth-foot">SEM NOME · Gestão inteligente. Controle total.</div></div></div>
 }
