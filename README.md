@@ -94,3 +94,4 @@ Não use dados pessoais ou financeiros reais antes de completar configuração, 
 - Use HTTPS em produção.
 - Restrinja acesso ao banco e configure backups externos testados.
 - Revise políticas LGPD e retenção de dados.
+- No Render, o frontend e a API usam domínios diferentes; o token de acesso fica no `sessionStorage` da aba e é enviado como Bearer para evitar bloqueio de cookies entre sites. Ele é removido ao sair ou ao expirar a sessão.
