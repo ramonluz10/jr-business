@@ -2,6 +2,15 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { canAssignUserRole, passwordValid } from '../src/settings.js';
+import { SESSION_TTL_SECONDS, setSessionCookies } from '../src/security.js';
+
+test('session cookies remain valid for the configured session duration', () => {
+  const cookies={};
+  setSessionCookies({cookie:(name,value,options)=>{cookies[name]={value,...options}}},'session-token');
+  assert.equal(SESSION_TTL_SECONDS,8*60*60);
+  assert.equal(cookies.jr_session.maxAge,SESSION_TTL_SECONDS*1000);
+  assert.equal(cookies.jr_csrf.maxAge,SESSION_TTL_SECONDS*1000);
+});
 
 test('password complexity requires uppercase, lowercase, number and symbol', () => {
   assert.equal(passwordValid('Senha!12345'), true);

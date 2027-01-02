@@ -24,6 +24,10 @@ export async function api(path, options={}) {
   }
   const response=await fetch(`${BASE}${path}`,{...options,headers,credentials:'include'});
   const data=await response.json().catch(()=>({}));
+  if(response.status===401 && !path.startsWith('/auth/')) {
+    clearSession();
+    window.dispatchEvent(new Event('session-expired'));
+  }
   if(!response.ok) throw new Error(data.error || 'Não foi possível concluir a operação.');
   return data;
 }

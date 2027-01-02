@@ -13,7 +13,7 @@ import { pool } from './db.js';
 import { authenticate } from './middleware.js';
 import { requirePermission,requirePlanModule } from './middleware.js';
 import { settingsRouter } from './settings.js';
-import { hashPassword, verifyPassword, passwordValid, encryptSensitive, decryptSensitive, setSessionCookies, clearSessionCookies, requireCsrf } from './security.js';
+import { hashPassword, verifyPassword, passwordValid, encryptSensitive, decryptSensitive, setSessionCookies, clearSessionCookies, requireCsrf, SESSION_TTL_SECONDS } from './security.js';
 
 dotenv.config();
 if (!process.env.JWT_SECRET || process.env.JWT_SECRET.length < 32) {
@@ -91,7 +91,7 @@ function issueToken(user) {
   return jwt.sign(
     { companyId: user.company_id, role: user.role, name: user.name },
     process.env.JWT_SECRET,
-    { subject: user.id, expiresIn: '15m', issuer: 'sem-nome', audience: 'sem-nome-web', algorithm: 'HS256' }
+    { subject: user.id, expiresIn: SESSION_TTL_SECONDS, issuer: 'sem-nome', audience: 'sem-nome-web', algorithm: 'HS256' }
   );
 }
 
@@ -153,8 +153,8 @@ app.post('/api/auth/register', asyncRoute(async (req,res) => {
     const csrf=setSessionCookies(res,token);
     await client.query(
       `INSERT INTO user_sessions(company_id,user_id,token_hash,ip_address,user_agent,expires_at)
-       VALUES($1,$2,$3,$4,$5,NOW()+INTERVAL '8 hours')`,
-      [user.company_id,user.id,crypto.createHash('sha256').update(token).digest('hex'),req.ip||req.socket.remoteAddress||null,req.headers['user-agent']||null]
+       VALUES($1,$2,$3,$4,$5,NOW()+($6 * INTERVAL '1 second'))`,
+      [user.company_id,user.id,crypto.createHash('sha256').update(token).digest('hex'),req.ip||req.socket.remoteAddress||null,req.headers['user-agent']||null,SESSION_TTL_SECONDS]
     );
     await client.query('COMMIT');
     res.status(201).json({ token, csrfToken:csrf, user: { id:user.id,name:user.name,email:user.email,role:user.role }, company: company.rows[0] });
@@ -224,8 +224,8 @@ app.post('/api/auth/login', asyncRoute(async (req,res) => {
   const csrf=setSessionCookies(res,token);
   await pool.query(
     `INSERT INTO user_sessions(company_id,user_id,token_hash,ip_address,user_agent,expires_at)
-     VALUES($1,$2,$3,$4,$5,NOW()+INTERVAL '8 hours')`,
-    [user.company_id,user.id,crypto.createHash('sha256').update(token).digest('hex'),req.ip||req.socket.remoteAddress||null,req.headers['user-agent']||null]
+     VALUES($1,$2,$3,$4,$5,NOW()+($6 * INTERVAL '1 second'))`,
+    [user.company_id,user.id,crypto.createHash('sha256').update(token).digest('hex'),req.ip||req.socket.remoteAddress||null,req.headers['user-agent']||null,SESSION_TTL_SECONDS]
   );
   await pool.query(
     `INSERT INTO audit_logs(company_id,user_id,operation_type,description,result,ip_address)

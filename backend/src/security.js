@@ -2,6 +2,8 @@ import argon2 from 'argon2';
 import bcrypt from 'bcryptjs';
 import crypto from 'node:crypto';
 
+export const SESSION_TTL_SECONDS = 8 * 60 * 60;
+
 export function passwordValid(password) {
   return typeof password === 'string' &&
     password.length >= 10 &&
@@ -34,7 +36,7 @@ export function setSessionCookies(res, token) {
     httpOnly: true,
     secure,
     sameSite: 'lax',
-    maxAge: 15 * 60 * 1000,
+    maxAge: SESSION_TTL_SECONDS * 1000,
     path: '/'
   });
   const csrf = crypto.randomBytes(32).toString('base64url');
@@ -42,7 +44,7 @@ export function setSessionCookies(res, token) {
     httpOnly: false,
     secure,
     sameSite: 'lax',
-    maxAge: 15 * 60 * 1000,
+    maxAge: SESSION_TTL_SECONDS * 1000,
     path: '/'
   });
   return csrf;
