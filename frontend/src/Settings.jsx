@@ -1,5 +1,5 @@
 import React,{useEffect,useRef,useState} from 'react';
-import { Building2,Users,ShieldCheck,Palette,GitBranch,ScrollText,DatabaseBackup,PlugZap,Landmark,Save,Plus,RefreshCcw,X,CalendarDays,ChevronLeft,ChevronRight } from 'lucide-react';
+import { Building2,Users,ShieldCheck,Palette,GitBranch,ScrollText,DatabaseBackup,PlugZap,Landmark,Save,Plus,RefreshCcw,X,CalendarDays,ChevronLeft,ChevronRight,Sparkles } from 'lucide-react';
 import { api,downloadApi } from './api';
 
 const pad=n=>String(n).padStart(2,'0');
@@ -237,5 +237,20 @@ export default function Settings(){
   <div className="settings-table" style={{marginTop:14}}><table><thead><tr><th>DATA</th><th>ADMINISTRADOR</th><th>OPERAÇÃO</th><th>DETALHES</th></tr></thead><tbody>{(data?.auditRows||[]).map(a=><tr key={a.id}><td>{new Date(a.created_at).toLocaleString('pt-BR')}</td><td>{a.responsible_name||a.responsible_email}</td><td>{a.operation_type}</td><td>{a.description} · {a.affected_type||''} {a.affected_id||''}</td></tr>)}</tbody></table></div></>}
 
  const render=tab==='company'?<Company/>:tab==='users'?<UsersPanel/>:tab==='appearance'?<Appearance/>:tab==='security'?<Security/>:tab==='branches'?<Branches/>:tab==='audit'?<Audit/>:tab==='backups'?<Backups/>:tab==='integrations'?<Integrations/>:<Platform/>;
- return <div className="settings-shell"><aside className="settings-menu">{tabs.map(([id,label,Icon])=><button key={id} className={tab===id?'active':''} onClick={()=>setTab(id)}><Icon size={18}/><span>{label}</span></button>)}</aside><section className="settings-work">{busy&&<div className="settings-loading">Carregando...</div>}{msg&&<div className="settings-message">{msg}<button onClick={()=>setMsg('')}><X size={14}/></button></div>}{render}</section></div>
+ const activeTab=tabs.find(([id])=>id===tab)||tabs[0];
+ const ActiveIcon=activeTab[2];
+ return <div className="settings-shell">
+  <header className="settings-hero">
+   <div className="settings-hero-mark"><Sparkles size={19}/></div>
+   <div className="settings-hero-copy"><span>WORKSPACE / CONTROLE DO AMBIENTE</span><h2>Configurações</h2><p>Personalize, proteja e administre sua operação em um só lugar.</p></div>
+   <div className="settings-hero-status"><i/> CENTRAL DE CONTROLE</div>
+  </header>
+  <aside className="settings-menu" aria-label="Seções de configuração">
+   {tabs.map(([id,label,Icon])=><button key={id} className={tab===id?'active':''} onClick={()=>setTab(id)} aria-current={tab===id?'page':undefined} title={label}><Icon size={17}/><span>{label}</span>{tab===id&&<i/>}</button>)}
+  </aside>
+  <section className="settings-work">
+   <div className="settings-section-title"><div className="settings-section-icon"><ActiveIcon size={18}/></div><div><span>CONFIGURAÇÃO ATUAL</span><h3>{activeTab[1]}</h3></div></div>
+   {busy&&<div className="settings-loading">Carregando...</div>}{msg&&<div className="settings-message">{msg}<button onClick={()=>setMsg('')}><X size={14}/></button></div>}{render}
+  </section>
+ </div>
 }
